@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Editor
+GenericName=Texteditor
+Comment=Textdateien schnell bearbeiten
+Exec=aco-edit %U
+Icon=accessories-text-editor
+Terminal=false
+Categories=Utility;TextEditor;GTK;
+MimeType=text/plain;text/markdown;text/x-csrc;text/x-c++src;text/x-python;text/x-rust;text/x-shellscript;application/x-shellscript;application/json;application/xml;application/toml;text/x-lua;text/css;text/html;
+Keywords=Text;Editor;Code;
+StartupNotify=true
