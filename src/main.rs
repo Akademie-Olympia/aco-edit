@@ -4,7 +4,7 @@
 //! numbers, search and replace; the colour scheme follows light/dark. One
 //! file per window; closing with unsaved changes asks first.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -17,21 +17,30 @@ const CSS: &str = "
 ";
 
 struct Editor {
-    window: adw::ApplicationWindow,
+    window: glib::WeakRef<adw::ApplicationWindow>,
     title: adw::WindowTitle,
     buffer: sourceview5::Buffer,
     view: sourceview5::View,
     search: sourceview5::SearchContext,
     replace: gtk::Entry,
-    path: RefCell<Option<PathBuf>>,
+    location: RefCell<Option<Location>>,
+    has_bom: Cell<bool>,
+    language: gtk::Label,
+    position: gtk::Label,
+}
+
+#[derive(Clone)]
+struct Location {
+    path: PathBuf,
+    etag: Option<glib::GString>,
 }
 
 impl Editor {
     fn file_name(&self) -> String {
-        self.path
+        self.location
             .borrow()
             .as_ref()
-            .and_then(|p| p.file_name())
+            .and_then(|location| location.path.file_name())
             .map_or_else(
                 || "Neues Dokument".to_owned(),
                 |n| n.to_string_lossy().into_owned(),
@@ -47,55 +56,120 @@ impl Editor {
         self.title
             .set_title(&format!("{modified}{}", self.file_name()));
         let dir = self
-            .path
+            .location
             .borrow()
             .as_ref()
-            .and_then(|p| p.parent())
-            .map(|d| d.display().to_string())
+            .and_then(|location| location.path.parent())
+            .map(|path| {
+                path.strip_prefix(glib::home_dir())
+                    .map(|relative| Path::new("~").join(relative))
+                    .unwrap_or_else(|_| path.to_owned())
+                    .display()
+                    .to_string()
+            })
             .unwrap_or_default();
-        self.title
-            .set_subtitle(&dir.replacen(&glib::home_dir().display().to_string(), "~", 1));
-        self.window.set_title(Some(&self.file_name()));
-    }
-
-    fn load(&self, path: &Path) {
-        match std::fs::read(path) {
-            Ok(bytes) => {
-                let text = String::from_utf8_lossy(&bytes);
-                self.buffer.begin_irreversible_action();
-                self.buffer.set_text(&text);
-                self.buffer.end_irreversible_action();
-                self.buffer.place_cursor(&self.buffer.start_iter());
-                let (content_type, _) =
-                    gio::content_type_guess(Some(path), Some(&bytes[..bytes.len().min(4096)]));
-                let language = sourceview5::LanguageManager::default()
-                    .guess_language(Some(path), Some(&content_type));
-                self.buffer.set_language(language.as_ref());
-                self.buffer.set_modified(false);
-                *self.path.borrow_mut() = Some(path.to_owned());
-                self.update_title();
-            }
-            Err(e) => aco_common::toast(&self.view, &format!("Kann nicht geöffnet werden: {e}")),
+        self.title.set_subtitle(&dir);
+        if let Some(window) = self.window.upgrade() {
+            window.set_title(Some(&self.file_name()));
         }
     }
 
-    fn save(self: &Rc<Self>, then: Option<Rc<dyn Fn()>>) {
-        let Some(path) = self.path.borrow().clone() else {
-            self.save_as(then);
+    fn update_position(&self) {
+        let cursor = self.buffer.iter_at_mark(&self.buffer.get_insert());
+        self.position.set_label(&format!(
+            "Zeile {}   Spalte {}",
+            cursor.line() + 1,
+            self.view.visual_column(&cursor) + 1,
+        ));
+    }
+
+    fn set_language(&self, path: &Path, bytes: &[u8]) {
+        let (content_type, _) =
+            gio::content_type_guess(Some(path), Some(&bytes[..bytes.len().min(4096)]));
+        let language =
+            sourceview5::LanguageManager::default().guess_language(Some(path), Some(&content_type));
+        self.buffer.set_language(language.as_ref());
+        self.language
+            .set_label(&language.map_or_else(|| "Klartext".into(), |language| language.name()));
+    }
+
+    fn load(&self, path: &Path) {
+        let file = gio::File::for_path(path);
+        let (bytes, etag) = match file.load_contents(gio::Cancellable::NONE) {
+            Ok(contents) => contents,
+            Err(error) => {
+                aco_common::toast(&self.view, &format!("Kann nicht geöffnet werden: {error}"));
+                return;
+            }
+        };
+        let bom = b"\xef\xbb\xbf";
+        let raw = bytes.strip_prefix(bom).unwrap_or(&bytes);
+        let Ok(text) = std::str::from_utf8(raw) else {
+            aco_common::toast(&self.view, "Die Datei ist kein gültiger UTF-8-Text.");
             return;
         };
+        if raw.contains(&0) {
+            aco_common::toast(&self.view, "Die Datei enthält Binärdaten.");
+            return;
+        }
+        self.has_bom.set(raw.len() != bytes.len());
+        self.buffer.begin_irreversible_action();
+        self.buffer.set_text(text);
+        self.buffer.end_irreversible_action();
+        self.buffer.place_cursor(&self.buffer.start_iter());
+        self.set_language(path, raw);
+        self.buffer.set_modified(false);
+        self.location.replace(Some(Location {
+            path: path.to_owned(),
+            etag,
+        }));
+        self.update_title();
+        self.update_position();
+    }
+
+    fn save(self: &Rc<Self>, then: Option<Rc<dyn Fn()>>) {
+        let location = self.location.borrow().clone();
+        if let Some(location) = location {
+            self.write(location, then);
+        } else {
+            self.save_as(then);
+        }
+    }
+
+    fn write(&self, mut location: Location, then: Option<Rc<dyn Fn()>>) {
         let text = self
             .buffer
             .text(&self.buffer.start_iter(), &self.buffer.end_iter(), true);
-        match std::fs::write(&path, text.as_bytes()) {
-            Ok(()) => {
+        let mut bytes = Vec::with_capacity(text.len() + 3);
+        if self.has_bom.get() {
+            bytes.extend_from_slice(b"\xef\xbb\xbf");
+        }
+        bytes.extend_from_slice(text.as_bytes());
+        let file = gio::File::for_path(&location.path);
+        match file.replace_contents(
+            &bytes,
+            location.etag.as_deref(),
+            false,
+            gio::FileCreateFlags::NONE,
+            gio::Cancellable::NONE,
+        ) {
+            Ok(etag) => {
+                self.set_language(&location.path, text.as_bytes());
+                location.etag = etag;
+                self.location.replace(Some(location));
                 self.buffer.set_modified(false);
                 self.update_title();
                 if let Some(then) = then {
                     then();
                 }
             }
-            Err(e) => aco_common::toast(&self.view, &format!("Nicht gespeichert: {e}")),
+            Err(error) if error.matches(gio::IOErrorEnum::WrongEtag) => {
+                aco_common::toast(
+                    &self.view,
+                    "Datei wurde außerhalb des Editors geändert. Speichere deine Fassung unter einem neuen Namen.",
+                );
+            }
+            Err(error) => aco_common::toast(&self.view, &format!("Nicht gespeichert: {error}")),
         }
     }
 
@@ -105,10 +179,12 @@ impl Editor {
             .initial_name(self.file_name())
             .build();
         let editor = self.clone();
-        dialog.save(Some(&self.window), gio::Cancellable::NONE, move |result| {
+        let Some(window) = self.window.upgrade() else {
+            return;
+        };
+        dialog.save(Some(&window), gio::Cancellable::NONE, move |result| {
             if let Some(path) = result.ok().and_then(|f| f.path()) {
-                *editor.path.borrow_mut() = Some(path);
-                editor.save(then.clone());
+                editor.write(Location { path, etag: None }, then.clone());
             }
         });
     }
@@ -135,7 +211,7 @@ impl Editor {
             "discard" => then(),
             _ => {}
         });
-        dialog.present(Some(&self.window));
+        dialog.present(self.window.upgrade().as_ref());
     }
 
     fn find_next(&self, backwards: bool) {
@@ -178,21 +254,24 @@ impl Editor {
         let editor = self.clone();
         dialog.connect_response(Some("go"), move |_, _| {
             if let Ok(line) = entry.text().trim().parse::<i32>() {
-                if let Some(mut iter) = editor.buffer.iter_at_line((line - 1).max(0)) {
+                if let Some(mut iter) = editor.buffer.iter_at_line(line.saturating_sub(1).max(0)) {
                     editor.buffer.place_cursor(&iter);
                     editor.view.scroll_to_iter(&mut iter, 0.2, false, 0.0, 0.0);
                 }
             }
         });
-        dialog.present(Some(&self.window));
+        dialog.present(self.window.upgrade().as_ref());
     }
 }
 
 /// Follow light/dark with the matching GtkSourceView scheme.
 fn follow_style(buffer: &sourceview5::Buffer) {
     let apply = {
-        let buffer = buffer.clone();
+        let buffer = buffer.downgrade();
         move |dark: bool| {
+            let Some(buffer) = buffer.upgrade() else {
+                return;
+            };
             let manager = sourceview5::StyleSchemeManager::default();
             let scheme = manager.scheme(if dark { "Adwaita-dark" } else { "Adwaita" });
             buffer.set_style_scheme(scheme.as_ref());
@@ -232,16 +311,20 @@ fn window(app: &adw::Application, path: Option<&Path>) {
         .build();
 
     let title = adw::WindowTitle::new("Editor", "");
-    let header = adw::HeaderBar::builder().title_widget(&title).build();
+    let header = adw::HeaderBar::builder()
+        .title_widget(&title)
+        .css_classes(["aco-titlebar"])
+        .build();
     let new = aco_common::icon_button("document-new-symbolic", "Neu (Strg + N)");
     let open = aco_common::icon_button("document-open-symbolic", "Öffnen (Strg + O)");
     let save = gtk::Button::builder()
         .label("Speichern")
+        .css_classes(["aco-primary"])
         .tooltip_text("Speichern (Strg + S)")
         .build();
     let menu = gio::Menu::new();
     menu.append(Some("Speichern unter …"), Some("win.save-as"));
-    menu.append(Some("Suchen und ersetzen"), Some("win.find"));
+    menu.append(Some("Suchen und ersetzen"), Some("win.replace"));
     menu.append(Some("Gehe zu Zeile …"), Some("win.line"));
     menu.append(Some("Zeilenumbruch"), Some("win.wrap"));
     let more = gtk::MenuButton::builder()
@@ -264,20 +347,26 @@ fn window(app: &adw::Application, path: Option<&Path>) {
     let find_previous = aco_common::icon_button("go-up-symbolic", "Vorheriger");
     let find_next = aco_common::icon_button("go-down-symbolic", "Nächster");
     let replace_one = gtk::Button::with_label("Ersetzen");
-    let replace_all = gtk::Button::with_label("Alle");
-    let search_row = gtk::Box::builder().spacing(6).build();
-    for w in [
-        find.upcast_ref::<gtk::Widget>(),
-        find_previous.upcast_ref(),
-        find_next.upcast_ref(),
-        replace.upcast_ref(),
-        replace_one.upcast_ref(),
-        replace_all.upcast_ref(),
-    ] {
-        search_row.append(w);
+    let replace_all = gtk::Button::with_label("Alle ersetzen");
+    for button in [&find_previous, &find_next, &replace_one, &replace_all] {
+        button.add_css_class("aco-tool");
     }
+    let search_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    find.set_hexpand(true);
+    search_row.append(&find);
+    search_row.append(&find_previous);
+    search_row.append(&find_next);
+    let replace_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    replace.set_hexpand(true);
+    replace_row.append(&replace);
+    replace_row.append(&replace_one);
+    replace_row.append(&replace_all);
+    replace_row.set_visible(false);
+    let search_tools = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    search_tools.append(&search_row);
+    search_tools.append(&replace_row);
     let search_bar = gtk::SearchBar::builder()
-        .child(&search_row)
+        .child(&search_tools)
         .show_close_button(true)
         .build();
     search_bar.connect_entry(&find);
@@ -292,37 +381,73 @@ fn window(app: &adw::Application, path: Option<&Path>) {
             .vexpand(true)
             .build(),
     );
+    let language = gtk::Label::builder()
+        .label("Klartext")
+        .hexpand(true)
+        .xalign(0.0)
+        .build();
+    let position = gtk::Label::builder().css_classes(["numeric"]).build();
+    let status = gtk::Box::new(gtk::Orientation::Horizontal, 16);
+    status.add_css_class("aco-statusbar");
+    status.add_css_class("dim-label");
+    status.append(&language);
+    status.append(&gtk::Label::new(Some("UTF-8")));
+    status.append(&position);
+
     let toolbar = adw::ToolbarView::new();
+    toolbar.add_bottom_bar(&status);
     toolbar.add_top_bar(&header);
     toolbar.set_content(Some(&aco_common::toast_overlay(&content)));
     let window = adw::ApplicationWindow::builder()
         .application(app)
         .title("Editor")
+        .css_classes(["aco-workspace"])
         .default_width(900)
         .default_height(700)
         .content(&toolbar)
         .build();
 
     let editor = Rc::new(Editor {
-        window: window.clone(),
+        window: window.downgrade(),
         title,
         buffer: buffer.clone(),
         view: view.clone(),
         search,
         replace,
-        path: RefCell::default(),
+        location: RefCell::default(),
+        has_bom: Cell::new(false),
+        language,
+        position,
     });
-    match path {
-        Some(p) if p.exists() => editor.load(p),
-        Some(p) => {
-            *editor.path.borrow_mut() = Some(p.to_owned());
-            editor.update_title();
+    if let Some(path) = path {
+        match path.try_exists() {
+            Ok(false) => {
+                editor.set_language(path, b"");
+                editor.location.replace(Some(Location {
+                    path: path.to_owned(),
+                    etag: None,
+                }));
+            }
+            _ => editor.load(path),
         }
-        None => editor.update_title(),
     }
+    editor.update_title();
+    editor.update_position();
+    buffer.connect_cursor_position_notify({
+        let editor = Rc::downgrade(&editor);
+        move |_| {
+            if let Some(editor) = editor.upgrade() {
+                editor.update_position();
+            }
+        }
+    });
     buffer.connect_modified_changed({
-        let e = editor.clone();
-        move |_| e.update_title()
+        let e = Rc::downgrade(&editor);
+        move |_| {
+            if let Some(e) = e.upgrade() {
+                e.update_title();
+            }
+        }
     });
     find.connect_search_changed({
         let e = editor.clone();
@@ -365,8 +490,11 @@ fn window(app: &adw::Application, path: Option<&Path>) {
         let (app, e) = (app.clone(), editor.clone());
         move || {
             let (app, e2) = (app.clone(), e.clone());
+            let Some(window) = e.window.upgrade() else {
+                return;
+            };
             aco_common::open_files(
-                &e.window,
+                &window,
                 "Datei öffnen",
                 &[
                     "text/*",
@@ -378,7 +506,7 @@ fn window(app: &adw::Application, path: Option<&Path>) {
                 move |files| {
                     for path in files.iter().filter_map(|f| f.path()) {
                         // An empty, untouched window takes the file; otherwise a new window.
-                        if e2.path.borrow().is_none()
+                        if e2.location.borrow().is_none()
                             && !e2.buffer.is_modified()
                             && e2.buffer.char_count() == 0
                         {
@@ -446,14 +574,24 @@ fn window(app: &adw::Application, path: Option<&Path>) {
             move || e.save_as(None)
         }),
     );
-    act(
-        "find",
-        &["<Primary>f", "<Primary>h"],
-        Box::new({
-            let b = search_bar.clone();
-            move || b.set_search_mode(true)
-        }),
-    );
+    for (name, key, show_replace) in [
+        ("find", "<Primary>f", false),
+        ("replace", "<Primary>h", true),
+    ] {
+        let bar = search_bar.clone();
+        let row = replace_row.clone();
+        let entry = find.clone();
+        act(
+            name,
+            &[key],
+            Box::new(move || {
+                row.set_visible(show_replace);
+                bar.set_search_mode(true);
+                entry.grab_focus();
+                entry.select_region(0, -1);
+            }),
+        );
+    }
     act(
         "line",
         &["<Primary>l"],
@@ -480,9 +618,11 @@ fn window(app: &adw::Application, path: Option<&Path>) {
         "close",
         &["<Primary>w"],
         Box::new({
-            let w = window.clone();
+            let w = window.downgrade();
             move || {
-                w.close();
+                if let Some(w) = w.upgrade() {
+                    w.close();
+                }
             }
         }),
     );

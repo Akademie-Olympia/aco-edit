@@ -1,10 +1,21 @@
 # ACO Editor (`aco-edit`)
 
-A small text editor for quick edits: GtkSourceView brings syntax colours for hundreds of languages, line numbers, search and replace and go to line; the colour scheme follows light/dark, and closing with unsaved changes asks first.
+A small UTF-8 text editor for quick edits. GtkSourceView provides syntax highlighting, line numbers, search and
+replace, and go to line. The status bar shows syntax, encoding and the current line and visual column.
+
+| Shortcut | Action |
+| --- | --- |
+| Ctrl+F / Ctrl+H | Find / find and replace |
+| Ctrl+L | Go to a line |
+| Alt+Z | Toggle line wrapping |
+| Ctrl+S / Ctrl+Shift+S | Save / save as |
+
+The editor preserves a UTF-8 byte order mark when present. Saving uses GIO file replacement and checks for
+external changes to the opened version. Closing with unsaved changes opens a confirmation dialog.
 
 Native app in Rust with GTK 4 and libadwaita: it follows the ACO theme (profile, light/dark, accent) through
-aco-gtk4 without code of its own, starts on demand and keeps nothing in the background. Shared parts (app start,
-dialogs, the GStreamer player) come from [aco-common](https://github.com/Akademie-Olympia/aco-common).
+aco-gtk4 without code of its own, starts on demand and keeps nothing in the background. Shared parts (app start and
+dialogs) come from [aco-common](https://github.com/Akademie-Olympia/aco-common).
 
 
 ```bash
