@@ -318,7 +318,7 @@ fn window(app: &adw::Application, path: Option<&Path>) {
     let new = aco_common::icon_button("document-new-symbolic", "Neu (Strg + N)");
     let open = aco_common::icon_button("document-open-symbolic", "Öffnen (Strg + O)");
     let save = gtk::Button::builder()
-        .label("Speichern")
+        .icon_name("document-save-symbolic")
         .css_classes(["aco-primary"])
         .tooltip_text("Speichern (Strg + S)")
         .build();
